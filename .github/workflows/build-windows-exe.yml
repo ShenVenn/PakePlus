@@ -1,0 +1,35 @@
+name: Build patched PakePlus (Windows only)
+
+on:
+    workflow_dispatch:
+
+jobs:
+    build:
+        runs-on: windows-latest
+        timeout-minutes: 60
+        steps:
+            - uses: actions/checkout@v4
+
+            - uses: dtolnay/rust-toolchain@stable
+
+            - uses: swatinem/rust-cache@v2
+              with:
+                  workspaces: src-tauri
+
+            # Frontend đã có sẵn trong thư mục dist/ nên không cần Node/pnpm.
+            # custom-protocol: nhúng dist vào exe (nếu thiếu, exe sẽ đòi localhost:1420).
+            - name: Build exe
+              working-directory: src-tauri
+              run: cargo build --release --features tauri/custom-protocol
+
+            - name: Collect files
+              shell: pwsh
+              run: |
+                  New-Item -ItemType Directory -Force out/PakePlus/data | Out-Null
+                  Copy-Item src-tauri/target/release/PakePlus.exe out/PakePlus/PakePlus.exe
+                  Copy-Item src-tauri/data/man.json, src-tauri/data/rh.exe, src-tauri/data/vconsole.min.js out/PakePlus/data/
+
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: PakePlus-patched-windows
+                  path: out/PakePlus
