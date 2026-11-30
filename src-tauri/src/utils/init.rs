@@ -2,6 +2,12 @@ use crate::command::cmds::{get_config_js, get_exe_dir, get_www_dir, load_man};
 use base64::{prelude::BASE64_STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Error, Value};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::time::{Duration, Instant};
+use tauri::webview::PageLoadEvent;
 use tauri::{utils::config::WindowConfig, App, Url, WebviewUrl, WindowEvent};
 use tauri_plugin_store::StoreExt;
 
@@ -34,8 +40,49 @@ pub fn url_encode(input: &str) -> String {
         .collect()
 }
 
+// ---------------------------------------------------------------------------
+// Startup tuning (chỉ áp dụng cho app đã build từ config, không áp dụng cho
+// giao diện PakePlus builder)
+// ---------------------------------------------------------------------------
+// false: hiện cửa sổ ngay khi trang BẮT ĐẦU tải (nền đen, YouTube hiện dần).
+// true : chờ trang tải XONG mới hiện cửa sổ (màn hình trống lâu hơn).
+const SHOW_WHEN_PAGE_FINISHED: bool = false;
+// Dự phòng: sau chừng này ms mà chưa có sự kiện tải trang thì vẫn hiện cửa sổ.
+const SHOW_FALLBACK_MS: u64 = 3000;
+// Ghi mốc thời gian khởi động ra file pakeplus-startup.log trong thư mục TEMP.
+// Đặt false khi đã đo xong.
+const STARTUP_TIMING_LOG: bool = true;
+
+fn log_timing(start: Instant, label: &str) {
+    if !STARTUP_TIMING_LOG {
+        return;
+    }
+    use std::io::Write;
+    let path = std::env::temp_dir().join("pakeplus-startup.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(f, "{:>6} ms  {}", start.elapsed().as_millis(), label);
+    }
+}
+
+// Hiện cửa sổ đúng một lần, dù được gọi từ sự kiện tải trang hay từ timer dự phòng.
+fn reveal(window: &tauri::WebviewWindow, shown: &AtomicBool, start: Instant, why: &str) {
+    if shown.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let _ = window.unminimize();
+    let _ = window.show();
+    let _ = window.set_focus();
+    log_timing(start, &format!("show() called ({})", why));
+}
+
 // handle something when start app
 pub async fn resolve_setup(app: &mut App) -> Result<(), Error> {
+    let start = Instant::now();
+    log_timing(start, "---- setup begin ----");
     let args: Vec<String> = std::env::args().collect();
     let args_str = args[1..].join("|");
     let args_base64 = BASE64_STANDARD.encode(args_str.as_bytes());
@@ -69,12 +116,18 @@ pub async fn resolve_setup(app: &mut App) -> Result<(), Error> {
     #[cfg(target_os = "windows")]
     let mut icon_bytes: Vec<u8> = Vec::new();
     // let mut ico_byte =
-    if man_content.len() > 0 {
+    let app_mode = man_content.len() > 0;
+    if app_mode {
         let mut man_config: Man = serde_json::from_str(&man_content).unwrap();
         let www_dir = get_www_dir(&startup_dir);
         let www_dir_str = www_dir.unwrap();
         man_config.window.label = "main".to_string();
         man_config.window.visible = false;
+        // Nền đen ngay từ lúc tạo WebView để không bị nháy trắng.
+        // Nếu người dùng đã tự đặt màu nền thì giữ nguyên.
+        if man_config.window.background_color.is_none() {
+            man_config.window.background_color = Some(tauri::utils::config::Color(0, 0, 0, 255));
+        }
         store_name = format!("{}.json", man_config.name.as_str());
         if www_dir_str.len() > 0 {
             man_config.window.url = WebviewUrl::External(Url::parse(&www_dir_str).unwrap());
@@ -97,11 +150,37 @@ pub async fn resolve_setup(app: &mut App) -> Result<(), Error> {
         }
     }
     // init window
-    let window = tauri::WebviewWindowBuilder::from_config(app_handle, &config)
+    log_timing(start, "config loaded, building window");
+    let shown = Arc::new(AtomicBool::new(false));
+    let mut builder = tauri::WebviewWindowBuilder::from_config(app_handle, &config)
         .unwrap()
-        .initialization_script(contents.as_str())
-        .build()
-        .unwrap();
+        .initialization_script(contents.as_str());
+    if app_mode {
+        let shown_cb = shown.clone();
+        builder = builder.on_page_load(move |win, payload| match payload.event() {
+            PageLoadEvent::Started => {
+                log_timing(start, "page load: started");
+                if !SHOW_WHEN_PAGE_FINISHED {
+                    reveal(&win, &shown_cb, start, "page started");
+                }
+            }
+            PageLoadEvent::Finished => {
+                log_timing(start, "page load: finished");
+                reveal(&win, &shown_cb, start, "page finished");
+            }
+        });
+    }
+    let window = builder.build().unwrap();
+    log_timing(start, "window built (hidden)");
+    if app_mode {
+        // Dự phòng: tránh trường hợp cửa sổ không bao giờ hiện.
+        let window_fb = window.clone();
+        let shown_fb = shown.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(SHOW_FALLBACK_MS)).await;
+            reveal(&window_fb, &shown_fb, start, "fallback timer");
+        });
+    }
     let store = app.store(store_name).unwrap();
     // store.clear();
     let window_size: Option<serde_json::Value> = store.get("window_size");
@@ -202,8 +281,12 @@ pub async fn resolve_setup(app: &mut App) -> Result<(), Error> {
             println!("drag_drop: {:?}", drag_drop);
         }
     });
-    window.unminimize().unwrap();
-    window.show().unwrap();
-    window.set_focus().unwrap();
+    if !app_mode {
+        // PakePlus builder: giữ nguyên hành vi cũ.
+        window.unminimize().unwrap();
+        window.show().unwrap();
+        window.set_focus().unwrap();
+    }
+    log_timing(start, "setup end");
     Ok(())
 }
